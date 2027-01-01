@@ -77,6 +77,28 @@ export class App {
   }
 
   private initializeRouteFallback() {
+    this.app.post("/api/transcribe", async (ctx) => {
+      try {
+        const body = await ctx.req.json().catch(() => ({}))
+        const transcript = String(body?.transcript || "").trim()
+        if (!transcript) return ctx.json({ success: false, message: "No transcript provided" }, 400)
+        const key = (ctx.env as any)?.GEMINI_API_KEY
+        if (!key) return ctx.json({ success: false, message: "GEMINI_API_KEY not set" }, 500)
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${key}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: "Clean up this live meeting transcript. Fix grammar/punctuation, then output:\n\n📌 KEY POINTS\n- ...\n\n📝 CLEAN TRANSCRIPT\n...\n\nRaw transcript:\n" + transcript }] }]
+          })
+        })
+        const data: any = await res.json()
+        const notes = data?.candidates?.[0]?.content?.parts?.[0]?.text || transcript
+        return ctx.json({ success: true, notes })
+      } catch (e: any) {
+        return ctx.json({ success: false, message: e?.message || "Transcribe failed" }, 500)
+      }
+    })
+
     this.app.notFound((ctx) => {
       return ctx.json({ success: false, message: 'route not found, check docs at https://saavn.dev/docs' }, 404)
     })
