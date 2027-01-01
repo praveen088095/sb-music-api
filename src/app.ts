@@ -90,11 +90,46 @@ export class App {
     const lang: string = body.lang || 'en-IN';
     const rawTranscript: string = (body.transcript || '').trim();
     const userName: string = (body.userName || '').trim();
+    const chunkMode: boolean = Boolean(body.chunkMode);
 
     if (!audioBase64 && !rawTranscript) {
       return c.json({ success: false, message: 'No audio or transcript provided' }, 400);
     }
 
+    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    // Fast path: live 12-second audio chunk -> transcript text only
+    if (chunkMode && audioBase64) {
+      const chunkPrompt = `Transcribe ONLY the spoken words in this short meeting audio clip (language hint: ${lang}, may mix English/Hindi/Telugu).
+Label distinct voices concisely as "Speaker 1:", "Speaker 2:", etc. if multiple people speak.
+If there is only silence, music, or unintelligible background noise with no clear speech, return an empty string "".
+Do NOT add any commentary, intro, or summary.`;
+
+      const res = await fetch(geminiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{
+            role: 'user',
+            parts: [
+              { text: chunkPrompt },
+              { inline_data: { mime_type: mimeType, data: audioBase64 } }
+            ]
+          }],
+          generationConfig: { temperature: 0.1 }
+        })
+      });
+
+      const data: any = await res.json();
+      if (!res.ok) {
+        return c.json({ success: false, message: data?.error?.message || 'Gemini chunk error' }, 500);
+      }
+      const chunkText = (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+      const cleaned = (chunkText === '""' || chunkText.toLowerCase() === 'none' || chunkText.toLowerCase() === '[silence]') ? '' : chunkText;
+      return c.json({ success: true, transcript: cleaned });
+    }
+
+    // Full analysis path -> structured 3-tab JSON
     const forMeRule = userName
       ? `The listener's name is "${userName}". Extract ONLY items specifically directed at, mentioning, or assigned to "${userName}" (questions asked to them, tasks/actions they must take, deadlines, or direct mentions). Use clear bullet points. If nothing in the meeting is directed at "${userName}", write: "No direct mentions or action items found for ${userName}."`
       : `No personal name was provided. List any clear action items or direct questions aimed at the listener if obvious, otherwise write: "Tap the 👤 Name button at the top to save your name so AI can highlight tasks meant specifically for you."`;
@@ -122,7 +157,6 @@ Return a JSON object with exactly three string fields:
       parts.push({ inline_data: { mime_type: mimeType, data: audioBase64 } });
     }
 
-    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`;
     const res = await fetch(geminiUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
