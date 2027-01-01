@@ -123,7 +123,7 @@ export class App {
   return new Response(null, { status: 101, webSocket: client } as any);
 });
 
-app.post('/api/transcribe', async (c) => {
+    this.app.post('/api/transcribe', async (c) => {
   try {
     const apiKey = (c.env as any)?.GEMINI_API_KEY;
     if (!apiKey) {
