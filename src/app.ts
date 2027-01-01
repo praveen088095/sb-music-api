@@ -77,39 +77,100 @@ export class App {
   }
 
   private initializeRouteFallback() {
-    this.app.post("/api/transcribe", async (ctx) => {
-      try {
-        const body = await ctx.req.json().catch(() => ({}))
-        const audioBase64 = String(body?.audioBase64 || "").trim()
-        const mimeType = String(body?.mimeType || "audio/mp4")
-        const lang = String(body?.lang || "en-IN")
-        const transcript = String(body?.transcript || "").trim()
-        const key = (ctx.env as any)?.GEMINI_API_KEY
-        if (!key) return ctx.json({ success: false, message: "GEMINI_API_KEY not set in Cloudflare" }, 500)
+    this.app.post('/api/transcribe', async (c) => {
+  try {
+    const apiKey = (c.env as any)?.GEMINI_API_KEY;
+    if (!apiKey) {
+      return c.json({ success: false, message: 'GEMINI_API_KEY not set in Cloudflare' }, 500);
+    }
 
-        const parts: any[] = audioBase64
-          ? [
-              { inlineData: { mimeType, data: audioBase64 } },
-              { text: `Transcribe this meeting audio accurately (primary language hint: ${lang}, may include mixed English/Hindi/Telugu). Identify different voices and label them clearly as Speaker 1, Speaker 2, Speaker 3, etc. Output strictly in this format:\n\n📌 KEY POINTS & ACTION ITEMS\n- ...\n\n🗣️ MEETING TRANSCRIPT\nSpeaker 1: ...\nSpeaker 2: ...` }
-            ]
-          : [
-              { text: "Clean up this live transcript. Fix grammar/punctuation, then output:\n\n📌 KEY POINTS\n- ...\n\n📝 CLEAN TRANSCRIPT\n...\n\nRaw transcript:\n" + transcript }
-            ]
-        if (!audioBase64 && !transcript) return ctx.json({ success: false, message: "No audio or transcript provided" }, 400)
+    const body = await c.req.json();
+    const audioBase64: string = body.audioBase64 || '';
+    const mimeType: string = body.mimeType || 'audio/mp4';
+    const lang: string = body.lang || 'en-IN';
+    const rawTranscript: string = (body.transcript || '').trim();
+    const userName: string = (body.userName || '').trim();
 
-        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${key}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ contents: [{ parts }] })
-        })
-        const data: any = await res.json()
-        const notes = data?.candidates?.[0]?.content?.parts?.[0]?.text || transcript || ""
-        if (!notes) return ctx.json({ success: false, message: data?.error?.message || "Empty AI response" }, 502)
-        return ctx.json({ success: true, notes })
-      } catch (e: any) {
-        return ctx.json({ success: false, message: e?.message || "Transcribe failed" }, 500)
-      }
-    })
+    if (!audioBase64 && !rawTranscript) {
+      return c.json({ success: false, message: 'No audio or transcript provided' }, 400);
+    }
+
+    const forMeRule = userName
+      ? `The listener's name is "${userName}". Extract ONLY items specifically directed at, mentioning, or assigned to "${userName}" (questions asked to them, tasks/actions they must take, deadlines, or direct mentions). Use clear bullet points. If nothing in the meeting is directed at "${userName}", write: "No direct mentions or action items found for ${userName}."`
+      : `No personal name was provided. List any clear action items or direct questions aimed at the listener if obvious, otherwise write: "Tap the 👤 Name button at the top to save your name so AI can highlight tasks meant specifically for you."`;
+
+    const promptText = audioBase64
+      ? `You are an expert meeting assistant. Listen to this meeting audio (primary language hint: ${lang}, may include English/Hindi/Telugu mix).
+Return a JSON object with exactly three string fields:
+1. "forMe": ${forMeRule}
+2. "summaryPlan": Write a structured, detailed meeting summary with:
+   - 📌 KEY DISCUSSION POINTS (concise bullets)
+   - ✅ DECISIONS MADE
+   - 🚀 PLAN OF ACTION (owner + task + timeline if mentioned)
+3. "transcript": Full clean speaker-by-speaker transcript labeling distinct voices as "Speaker 1:", "Speaker 2:", "Speaker 3:", etc. If a speaker's real name is clear from context, format as "Speaker 1 (Name):".`
+      : `You are an expert meeting assistant. Analyze this raw meeting transcript:
+---
+${rawTranscript}
+---
+Return a JSON object with exactly three string fields:
+1. "forMe": ${forMeRule}
+2. "summaryPlan": Write a structured meeting summary with 📌 KEY DISCUSSION POINTS, ✅ DECISIONS MADE, and 🚀 PLAN OF ACTION.
+3. "transcript": Clean, punctuated version of the transcript (preserving or labeling speakers if clear).`;
+
+    const parts: any[] = [{ text: promptText }];
+    if (audioBase64) {
+      parts.push({ inline_data: { mime_type: mimeType, data: audioBase64 } });
+    }
+
+    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const res = await fetch(geminiUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts }],
+        generationConfig: {
+          temperature: 0.2,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: 'OBJECT',
+            properties: {
+              forMe: { type: 'STRING' },
+              summaryPlan: { type: 'STRING' },
+              transcript: { type: 'STRING' }
+            },
+            required: ['forMe', 'summaryPlan', 'transcript']
+          }
+        }
+      })
+    });
+
+    const data: any = await res.json();
+    if (!res.ok) {
+      return c.json({ success: false, message: data?.error?.message || 'Gemini API error' }, 500);
+    }
+
+    const rawOut = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    let parsed: any = {};
+    try {
+      parsed = JSON.parse(rawOut);
+    } catch {
+      parsed = { forMe: '', summaryPlan: rawOut, transcript: rawTranscript || rawOut };
+    }
+
+    const forMe = (parsed.forMe || '').trim();
+    const summaryPlan = (parsed.summaryPlan || '').trim();
+    const transcript = (parsed.transcript || '').trim();
+    const notes = [
+      forMe ? `🎯 FOR ${userName ? userName.toUpperCase() : 'ME'}\n${forMe}` : '',
+      summaryPlan ? `📋 SUMMARY & PLAN\n${summaryPlan}` : '',
+      transcript ? `🗣️ TRANSCRIPT\n${transcript}` : ''
+    ].filter(Boolean).join('\n\n');
+
+    return c.json({ success: true, forMe, summaryPlan, transcript, notes });
+  } catch (err: any) {
+    return c.json({ success: false, message: err?.message || 'Transcribe error' }, 500);
+  }
+});
     this.app.notFound((ctx) => {
       return ctx.json({ success: false, message: 'route not found, check docs at https://saavn.dev/docs' }, 404)
     })
