@@ -77,7 +77,53 @@ export class App {
   }
 
   private initializeRouteFallback() {
-    this.app.post('/api/transcribe', async (c) => {
+    this.app.get('/api/transcribe-live', async (c) => {
+  if ((c.req.header('Upgrade') || '').toLowerCase() !== 'websocket') {
+    return c.text('Expected WebSocket upgrade', 426);
+  }
+  const apiKey = (c.env as any)?.GEMINI_API_KEY;
+  if (!apiKey) {
+    return c.text('GEMINI_API_KEY not set', 500);
+  }
+
+  const upstreamUrl = `https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
+  const upstreamRes = await fetch(upstreamUrl, {
+    headers: { Upgrade: 'websocket' }
+  });
+  const upstream = (upstreamRes as any).webSocket;
+  if (!upstream) {
+    const errText = await upstreamRes.text().catch(() => 'Upstream WS handshake failed');
+    return c.text(errText, 502);
+  }
+  upstream.accept();
+
+  const pair = new (globalThis as any).WebSocketPair();
+  const [client, server] = Object.values(pair) as any[];
+  server.accept();
+
+  server.addEventListener('message', (ev: any) => {
+    try { upstream.send(ev.data); } catch {}
+  });
+  upstream.addEventListener('message', (ev: any) => {
+    try { server.send(ev.data); } catch {}
+  });
+  server.addEventListener('close', (ev: any) => {
+    try { upstream.close(ev.code || 1000, ev.reason || ''); } catch {}
+  });
+  upstream.addEventListener('close', (ev: any) => {
+    try { server.close(ev.code || 1000, ev.reason || ''); } catch {}
+  });
+  server.addEventListener('error', () => {
+    try { upstream.close(1011, 'client error'); } catch {}
+  });
+  upstream.addEventListener('error', () => {
+    try { server.close(1011, 'upstream error'); } catch {}
+  });
+
+  return new Response(null, { status: 101, webSocket: client } as any);
+});
+
+app.post('/api/transcribe', async (c) => {
   try {
     const apiKey = (c.env as any)?.GEMINI_API_KEY;
     if (!apiKey) {
