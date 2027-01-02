@@ -123,6 +123,39 @@ export class App {
   return new Response(null, { status: 101, webSocket: client } as any);
 });
 
+    this.app.post('/api/ocr', async (c) => {
+      try {
+        const body = await c.req.json();
+        const imageBase64 = (body?.imageBase64 || '').toString().trim();
+        const mimeType = (body?.mimeType || 'image/jpeg').toString();
+        if (!imageBase64) return c.json({ error: 'Missing imageBase64' }, 400);
+
+        const apiKey = (c.env as any).GEMINI_API_KEY;
+        if (!apiKey) return c.json({ error: 'Missing Gemini API key' }, 500);
+
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{
+              parts: [
+                { text: 'Extract all readable text from this desk note or photo accurately. Preserve line breaks. Return ONLY the extracted text with no markdown fences or extra commentary.' },
+                { inline_data: { mime_type: mimeType, data: imageBase64 } }
+              ]
+            }]
+          })
+        });
+
+        const data: any = await resp.json();
+        const text = data?.candidates?.[0]?.content?.parts?.map((p: any) => p.text || '').join('')?.trim() || '';
+        if (!text) return c.json({ error: data?.error?.message || 'No text found in image' }, 422);
+        return c.json({ text });
+      } catch (e: any) {
+        return c.json({ error: e?.message || 'OCR failed' }, 500);
+      }
+    });
+
     this.app.post('/api/transcribe', async (c) => {
   try {
     const apiKey = (c.env as any)?.GEMINI_API_KEY;
